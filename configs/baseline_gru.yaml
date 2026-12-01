@@ -55,10 +55,10 @@ model:
   init_args:
     in_channels: 3
     kernel_size: 16
-    hidden: 512
+    hidden: 1200
     num_layers: 3
     dropout: 0.1
-    lr: 1.0e-3
+    lr: 1.0e-4
     weight_decay: 0.01
     warmup_steps: 1000
     # v2: work on sign(x)*log(1+|x|) of the anchor-normalised window (pilot decides)

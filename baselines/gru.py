@@ -61,6 +61,8 @@ class GRULightning(LightningModule):
             x, y = compress_amplitude(x), compress_amplitude(y)
         pred, _ = self.net(x)
         loss = log_cosh(pred.float() - y.float()).mean()
+        if prefix == "train" and not torch.isfinite(loss):          # stop at once instead of training on NaN
+            raise RuntimeError(f"training diverged: loss {loss.item()} at step {self.global_step}")
         self.log(f"{prefix}_loss", loss, prog_bar=True, sync_dist=True)
         if prefix == "val":
             self.log("val_mse", torch.mean((pred.float() - y.float()) ** 2), sync_dist=True)
