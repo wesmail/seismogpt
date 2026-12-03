@@ -9,6 +9,7 @@ eda_plots/
 # SLURM logs
 *.out
 *.err
+*.log
 
 # review material (peer review is confidential)
 REVISION.md
@@ -22,4 +23,4 @@ results/
 checkpoints/
 logs/
 wandb/
-*.log
+results/

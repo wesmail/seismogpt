@@ -1,0 +1,44 @@
+# Ablation (JGR revision): SeismoGPT trained with the GRU's loss.
+# Same network and data as train.yaml; only the training objective changes: one-step log-cosh,
+# no extra horizons, no STFT, no coherence, no temporal-delta term. Separates "architecture" from "loss".
+#   sbatch slurm/train_slurm.sh configs/train.yaml configs/ablation_h1.yaml
+trainer:
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        dirpath: checkpoints/seismogpt_h1
+        filename: "best-{epoch}-{step}"
+        mode: "min"
+        monitor: "val_loss"
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        dirpath: checkpoints/seismogpt_h1
+        filename: "latest-{epoch}-{step}"
+        monitor: null
+        save_top_k: 1
+        every_n_epochs: 1
+    - class_path: lightning.pytorch.callbacks.EarlyStopping
+      init_args:
+        monitor: "val_loss"
+        patience: 10
+  logger:
+    - class_path: lightning.pytorch.loggers.TensorBoardLogger
+      init_args:
+        save_dir: "."
+        name: "logs_h1"
+    - class_path: lightning.pytorch.loggers.WandbLogger
+      init_args:
+        project: seismogpt-review
+        name: seismogpt_h1
+        save_dir: "."
+        log_model: false
+model:
+  init_args:
+    num_pred_horizons: 1
+    stft_enable: false
+    stft_weight: 0.0
+    lambda_coherence: 0.0
+    temporal_delta_weight: 0.0
+data:
+  init_args:
+    num_pred_horizons: 1
