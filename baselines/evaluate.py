@@ -77,7 +77,8 @@ def main():
     items = np.sort(np.random.default_rng(a.seed).choice(len(ds), size=n, replace=False))
 
     loader = DataLoader(_ItemSubset(ds, items), batch_size=1, shuffle=False,
-                        num_workers=a.num_workers)
+                        num_workers=a.num_workers,
+                        multiprocessing_context="fork" if a.num_workers > 0 else None)
     rows, contexts, ns, truths, metas = [], [], [], [], []
     for idx, x in tqdm(loader, total=n, desc="load", unit="item"):
         item, x = int(idx[0]), x[0]                                  # x [T, C, K]

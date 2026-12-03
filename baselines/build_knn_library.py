@@ -48,7 +48,8 @@ cum = open_memmap(out / "cum_energy.npy", mode="w+", dtype=np.float32, shape=(N,
 print(f"library: {N:,} windows x {T} tokens = {tokens.nbytes / 1e9:.1f} GB")
 
 row = 0
-for batch in tqdm(DataLoader(Subset(ds, idx), batch_size=a.batch, num_workers=a.num_workers),
+for batch in tqdm(DataLoader(Subset(ds, idx), batch_size=a.batch, num_workers=a.num_workers,
+                             multiprocessing_context="fork" if a.num_workers > 0 else None),
                   desc="library"):
     x = batch["x"][:, :T].numpy()                           # [B, T, C, K]
     tokens[row:row + len(x)] = x

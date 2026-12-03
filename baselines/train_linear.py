@@ -35,7 +35,8 @@ ap.add_argument("--seed", type=int, default=0)
 a = ap.parse_args()
 
 ds, idx = training_split(a.data_dir, a.n_items, a.seed)
-loader = DataLoader(Subset(ds, idx), batch_size=a.batch, num_workers=a.num_workers)
+loader = DataLoader(Subset(ds, idx), batch_size=a.batch, num_workers=a.num_workers,
+                    multiprocessing_context="fork" if a.num_workers > 0 else None)   # Python 3.14 default is forkserver
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 
 A = b = yy = None
