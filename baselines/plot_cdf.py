@@ -20,6 +20,10 @@ It also prints a quantile table (10, 25, 50, 75, 90 %) and the fractions above 0
 
   python baselines/plot_cdf.py --results results/cmp --metric ncc_Z \
       --data_dir /path/test --band 50 60 --out results/cmp/cdf_ncc_Z
+
+    python baselines/plot_cdf.py --results results/cmp --metric ncc_Z --data_dir local/test --band 50 60 \
+    --models persistence ar_burg linear knn knn_params knn_params_aligned gru_best27 sgpt_best25 \
+    --out results/cmp/cdf_ncc_Z      
 """
 import argparse
 import sys
@@ -35,13 +39,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from baselines.forecasters import MODELS                 # noqa: E402
 
 CONFIGS = {"A": "1_120", "B": "1_240", "C": "2_240"}
-COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#8a5cd1", "#c7a21b", "#d6458f", "#52514e", "#3fa7c4"]
+# One fixed colour and line style per model, so a colour is never reused within one plot.
+# The two networks are solid and strong; the simple baselines are thin and dashed.
+STYLE = {
+    "sgpt_best25":        ("#1f5fbf", "-",  2.2),
+    "seismogpt":          ("#1f5fbf", "-",  2.2),
+    "gru_best27":         ("#e0582a", "-",  2.2),
+    "gru":                ("#e0582a", "-",  2.2),
+    "knn":                ("#1a9e6c", "--", 1.4),
+    "knn_params_aligned": ("#8a5cd1", "--", 1.4),
+    "knn_params":         ("#c98fd9", ":",  1.4),
+    "linear":             ("#b58a00", ":",  1.2),
+    "ar_burg":            ("#7a7a75", ":",  1.2),
+    "persistence":        ("#b0b0aa", ":",  1.2),
+}
+EXTRA = ["#2a9bd6", "#d6458f", "#52514e", "#6b8e23"]     # for models not listed above
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("--results", default="results/eval", help="folder with one subfolder per model")
 ap.add_argument("--metric", default="ncc_Z", help="an NCC column of the CSVs, e.g. ncc_Z, ncc_global")
 ap.add_argument("--data_dir", help="test set, to split by distance (needs --band)")
 ap.add_argument("--band", type=float, nargs=2, help="held-out distance band in degrees, e.g. 50 60")
+ap.add_argument("--models", nargs="+",
+                help="only these models (folder names); default: all except zero, which is a flat line")
 ap.add_argument("--out", default="results/cdf", help="prefix for the figure (.pdf, .png) and table (.csv)")
 a = ap.parse_args()
 
@@ -57,6 +77,7 @@ def load(config):
         return {}, []
     common = sorted(set.intersection(*(set(s.index) for s in found.values())))
     order = [m for m in MODELS if m in found] + [m for m in found if m not in MODELS]
+    order = [m for m in order if (m in a.models if a.models else m != "zero")]
     return {m: found[m].loc[common] for m in order}, common
 
 
@@ -70,7 +91,8 @@ if a.data_dir and a.band:
 
 configs = [c for c in CONFIGS if load(c)[0]]
 models = list(load(configs[0])[0]) if configs else []
-color = {m: COLORS[i % len(COLORS)] for i, m in enumerate(models)}    # fixed per model, never by rank
+extra = iter(EXTRA * 3)
+style = {m: STYLE.get(m) or (next(extra), "-.", 1.4) for m in models}   # fixed per model, never by rank
 
 plt.rcParams.update({"font.size": 8, "axes.spines.top": False, "axes.spines.right": False,
                      "axes.grid": True, "grid.color": "#e4e3df", "grid.linewidth": 0.6})
@@ -89,8 +111,9 @@ for i, config in enumerate(configs):
         for m, s in res.items():
             v = s.loc[items].to_numpy()
             err = np.clip(np.sort(1.0 - v), e_min, 2.0)                  # 0 = perfect, 2 = inverted
-            ax.step(err, np.arange(1, len(err) + 1) / len(err), where="post", lw=1.4,
-                    color=color[m], label=m)
+            c, ls, lw = style[m]
+            ax.step(err, np.arange(1, len(err) + 1) / len(err), where="post", lw=lw, ls=ls,
+                    color=c, label=m)
             q = np.percentile(v, [10, 25, 50, 75, 90])
             rows.append({"config": config, "subset": name, "model": m, "n": len(v),
                          "q10": q[0], "q25": q[1], "median": q[2], "q75": q[3], "q90": q[4],
@@ -105,7 +128,7 @@ for i, config in enumerate(configs):
             ax.set_ylabel("fraction of items with error ≤ e")
         if i == len(configs) - 1:
             ax.set_xlabel(f"forecast error e = 1 − {a.metric}  (log scale; left = better)")
-axs[0, 0].legend(loc="upper left", frameon=False)
+axs[0, 0].legend(loc="upper left", frameon=False, fontsize=7)
 
 out = Path(a.out)
 out.parent.mkdir(parents=True, exist_ok=True)

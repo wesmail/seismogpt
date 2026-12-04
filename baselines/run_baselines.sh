@@ -25,7 +25,7 @@ TEST=${TEST:?set TEST to the folder with the test files}
 SEED=${SEED:-42}
 BAND=${BAND:-50 60}
 REFERENCE=${REFERENCE:-sgpt_best25}        # used for the paired comparison if its results are in $OUT
-MODELS=${MODELS:-zero persistence ar_burg linear knn knn_params}
+MODELS=${MODELS:-zero persistence ar_burg linear knn knn_params knn_params_aligned}
 
 if [[ "${SMOKE:-0}" == 1 ]]; then
   N=${N:-40}; N_LINEAR=${N_LINEAR:-2000}; N_KNN=${N_KNN:-3000}
@@ -71,9 +71,17 @@ if [[ " $MODELS " == *" knn"* ]]; then
   fi
 fi
 
+# A library built before knn_params_aligned existed has no P and S times in its index.
+# Add them (seconds; the 7.4 GB of waveforms are not rebuilt).
+if [[ " $MODELS " == *" knn_params_aligned "* && -f $KNN_LIB/index.csv ]] \
+   && ! head -1 "$KNN_LIB/index.csv" | grep -q trace_s_arrival_s; then
+  step update_index python baselines/build_knn_library.py --data_dir "$TRAIN" --out "$KNN_LIB" --update_index
+fi
+
 # 3. score every model on A, B, C
 declare -A OPT=( [zero]="" [persistence]="" [ar_burg]="" [linear]="--weights $LINEAR"
-                 [knn]="--library $KNN_LIB" [knn_params]="--library $KNN_LIB" )
+                 [knn]="--library $KNN_LIB" [knn_params]="--library $KNN_LIB"
+                 [knn_params_aligned]="--library $KNN_LIB" )
 for model in $MODELS; do
   for cfg in "1 120" "1 240" "2 240"; do
     read -r ratio future <<< "$cfg"
@@ -107,7 +115,7 @@ fi
 echo; echo "=== $(date '+%F %T')  summary"
 fail=0; total=0
 for k in "${!STATUS[@]}"; do
-  printf '  %-22s %-28s %6d s\n' "$k" "${STATUS[$k]}" "${SECS[$k]}"
+  printf '  %-26s %-28s %6d s\n' "$k" "${STATUS[$k]}" "${SECS[$k]}"
 done | sort
 for k in "${!STATUS[@]}"; do total=$((total + SECS[$k])); [[ ${STATUS[$k]} == ok ]] || fail=$((fail + 1)); done
 echo "  total: $((total / 60)) min, failed steps: $fail"
@@ -122,7 +130,8 @@ if [[ "${SMOKE:-0}" == 1 ]]; then
     case $k in
       fit_linear)     f=$(( NL / N_LINEAR ));;
       build_library)  f=$(( NK / N_KNN ));;
-      knn*)           f=$(( (NR / N) * 4 ));;      # more items, and a larger library to search
+      knn*)           f=$(( (NR / N) * 4 ));;
+      update_index)   f=1;;      # more items, and a larger library to search
       compare*|plot*) f=1;;
       *)              f=$(( NR / N ));;
     esac

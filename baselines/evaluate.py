@@ -92,7 +92,11 @@ def main():
         contexts.append(x[:T_ctx].clone())                           # the forecaster sees ONLY this
         truths.append(x[T_ctx:T_ctx + n_fut].clone())
         ns.append(n_fut)
-        metas.append(meta.iloc[item].to_dict())                     # only knn_params reads it
+        m = meta.iloc[item].to_dict()                                # only the knn_params models read it
+        # knn_params_aligned shifts its copy in time and needs the two numbers that defined
+        # this context: its length in seconds and the sampling rate
+        m["_ctx_secs"], m["_fs"] = float(ctx_secs), float(fs)
+        metas.append(m)
 
     # ---- forecast ---------------------------------------------------------------------
     model = build(a.model, a)
@@ -121,6 +125,8 @@ def main():
         w.writerows(out)
     info = {"model": a.model, "seconds_per_item": secs / n, "items": n,
             "args": {k: v for k, v in vars(a).items()}}
+    if getattr(model, "last_mismatch", None) is not None:            # knn_params: how close the neighbours were
+        info["knn_mismatch"] = model.last_mismatch
     if getattr(model, "last_neighbours", None) is not None:          # knn: which training window
         info["knn_neighbours"] = {int(i): model.last_neighbours[b].tolist() for b, i in enumerate(rows)}
     Path(a.csv + ".json").write_text(json.dumps(info, indent=1))

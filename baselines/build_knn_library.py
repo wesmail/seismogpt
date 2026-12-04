@@ -36,10 +36,46 @@ ap.add_argument("--out", default="knn_lib")
 ap.add_argument("--batch", type=int, default=64)
 ap.add_argument("--num_workers", type=int, default=8)
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--update_index", action="store_true",
+                help="rewrite only index.csv of an existing library (adds the P and S arrival times "
+                     "that knn_params_aligned needs); the waveforms are not touched")
 a = ap.parse_args()
 
-ds, idx = training_split(a.data_dir, a.n_items, a.seed)
+
+def write_index(ds, idx, out):
+    """index.csv: one row per library window, in the order of tokens.npy.
+
+    Source parameters for knn_params, and the P and S arrival times, which
+    knn_params_aligned needs to copy a neighbour from the right point of its record.
+    """
+    cols = [c for c in ("distance_deg", "src_depth_km", "azimuth_deg", "Mw", "m_rr", "m_tt", "m_pp",
+                        "m_rt", "m_rp", "m_tp", "event_id", "trace_p_arrival_s", "trace_s_arrival_s")
+            if c in ds.metadata.columns]
+    index = ds.metadata.iloc[idx][cols].reset_index(drop=True)
+    index.insert(0, "item", idx)
+    index.to_csv(out / "index.csv", index_label="row")
+
+
 out = Path(a.out)
+if a.update_index:
+    # A library built before knn_params_aligned existed has no arrival times in its index.
+    # They are in the training metadata, so the index can be rewritten in seconds, without
+    # reading 200 000 waveforms again. The rows are identified by "item", the position of
+    # each window in the training set, which the old index already stores.
+    import pandas as pd
+    old = pd.read_csv(out / "index.csv")
+    ds, _ = training_split(a.data_dir, 1, a.seed)          # only the dataset is needed here
+    idx = old["item"].to_numpy()
+    # guard: the same --data_dir (same files) as when the library was built, or "item"
+    # would point at different traces
+    now = ds.metadata.iloc[idx]["distance_deg"].to_numpy()
+    if not np.allclose(now, old["distance_deg"].to_numpy()):
+        sys.exit("ERROR: --data_dir is not the folder this library was built from (distances differ)")
+    write_index(ds, idx, out)
+    print(f"updated {out}/index.csv: {len(idx):,} rows, columns {list(pd.read_csv(out / 'index.csv', nrows=0).columns)}")
+    sys.exit(0)
+
+ds, idx = training_split(a.data_dir, a.n_items, a.seed)
 out.mkdir(parents=True, exist_ok=True)
 C, K = ds[int(idx[0])]["x"].shape[1:]
 N, T = len(idx), a.max_tokens
@@ -58,9 +94,5 @@ for batch in tqdm(DataLoader(Subset(ds, idx), batch_size=a.batch, num_workers=a.
 tokens.flush()
 cum.flush()
 
-cols = [c for c in ("distance_deg", "src_depth_km", "azimuth_deg", "Mw", "m_rr", "m_tt", "m_pp",
-                    "m_rt", "m_rp", "m_tp", "event_id") if c in ds.metadata.columns]   # knn_params needs these
-index = ds.metadata.iloc[idx][cols].reset_index(drop=True)
-index.insert(0, "item", idx)
-index.to_csv(out / "index.csv", index_label="row")
+write_index(ds, idx, out)
 print(f"wrote {out}/")

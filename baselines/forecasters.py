@@ -310,6 +310,11 @@ class KNNParams(KNN):
         for g in self.GROUPS:                                  # each group counts once in total
             self.w[g] = 1.0 / np.sqrt(len(g))
         self.lib_f = torch.from_numpy(self._scale(f)).float().to(self.device)
+        # Kept for the mismatch report below and for knn_params_aligned: the raw (unscaled)
+        # parameters of every library window, and the index table itself.
+        self.lib_raw = f
+        self.index = pd.read_csv(Path(library) / "index.csv")
+        self.last_mismatch = None                              # filled by _search, saved in the .json
 
     def _scale(self, f):
         return (f - self.mu) / self.sd * self.w
@@ -333,7 +338,98 @@ class KNNParams(KNN):
                 d, i = torch.cat([best_d, d], 1), torch.cat([best_i, i], 1)
             best_d, pos = d.topk(self.k, dim=1, largest=False)
             best_i = i.gather(1, pos)
-        return best_i.cpu().numpy()
+        best_i = best_i.cpu().numpy()
+        self._report_mismatch(q, best_i)
+        return best_i
+
+    def _report_mismatch(self, q, best_i):
+        """How far is the nearest library window from each query, in physical units?
+
+        Why this exists: the first full run gave knn_params an NCC of about zero, far below
+        the waveform look-up. A look-up can only be as good as its neighbour is close. With
+        8 independent parameters and 200 000 library windows the nearest neighbour may still
+        be several degrees away in distance, which moves the S arrival by tens of seconds.
+        These numbers show whether that is what happens, instead of leaving it a guess.
+        """
+        j = best_i[:, 0]                                       # the nearest neighbour of each query
+        flipped = j < 0                                        # found with the mechanism reversed
+        nb = self.lib_raw[np.where(flipped, -j - 1, j)]        # its parameters, [B, 10]
+        d_az = np.rad2deg(np.arccos(np.clip(q[:, 2] * nb[:, 2] + q[:, 3] * nb[:, 3], -1, 1)))
+        cos_m = (q[:, 4:] * nb[:, 4:]).sum(1) * np.where(flipped, -1.0, 1.0)   # unit tensors
+        m = {"distance_deg": np.abs(q[:, 0] - nb[:, 0]),
+             "depth_km": np.abs(q[:, 1] - nb[:, 1]),
+             "azimuth_deg": d_az,
+             "mechanism_angle_deg": np.rad2deg(np.arccos(np.clip(cos_m, -1, 1)))}
+        self.last_mismatch = {k: {"median": float(np.median(v)), "p90": float(np.percentile(v, 90))}
+                              for k, v in m.items()}
+        print("nearest neighbour in parameter space, median (90th percentile) of the difference:")
+        for k, v in self.last_mismatch.items():
+            print(f"  {k:<20s} {v['median']:8.2f}  ({v['p90']:.2f})")
+
+
+# ======================================================================================
+# 6c. Parameter look-up, ALIGNED. Same search as 6b; only the copy differs.
+#
+#     Why: 6b copies the neighbour's tokens from the QUERY's forecast start. But the
+#     neighbour is at a slightly different distance, so ITS S wave arrives at a different
+#     time. A neighbour 3 degrees away has its S arrival about 25 s earlier or later; the
+#     copy is then out of step with the truth and the NCC falls to zero, although the
+#     neighbour's waveform may look very similar. That is a weakness of the copy rule,
+#     not of the idea of looking up by parameters.
+#
+#     Here the neighbour's continuation is taken from the corresponding point of ITS OWN
+#     record. The forecast of the query starts ctx_secs = ratio x (S-P)_query after P.
+#     In the neighbour, the same point is ratio x (S-P)_neighbour after P. So the copy
+#     starts  shift = ratio x ((S-P)_nb - (S-P)_q) x fs  samples later (or earlier) in
+#     the neighbour. The shift is applied in samples, not tokens: a token is 8.4 s long,
+#     and a misalignment of half a token would already spoil the comparison.
+#
+#     Still an oracle (it uses the true source parameters and arrival times), and still
+#     a pure copy: nothing is stretched or rescaled.
+# ======================================================================================
+class KNNParamsAligned(KNNParams):
+    name = "knn_params_aligned"
+
+    def __init__(self, library, **kw):
+        super().__init__(library, **kw)
+        need = {"trace_p_arrival_s", "trace_s_arrival_s"}
+        if not need <= set(self.index.columns):                # libraries built before this model existed
+            raise ValueError("the library index has no P and S arrival times; add them (no rebuild) with\n"
+                             "  python baselines/build_knn_library.py --data_dir <train> --out <library> --update_index")
+        self.lib_ps = (self.index["trace_s_arrival_s"] - self.index["trace_p_arrival_s"]).to_numpy(np.float64)
+
+    @torch.no_grad()
+    def forecast_many(self, contexts, ns, metas=None):
+        N, T_lib, C, K = self.tokens.shape
+        T_q = torch.tensor([c.shape[0] for c in contexts])
+        best_i = self._search(contexts, T_q, metas)            # same neighbours as knn_params
+        self.last_neighbours = best_i
+        preds, shifts = [], []
+        for b in range(len(contexts)):
+            t0, n = int(T_q[b]), ns[b]
+            ps_q = metas[b]["trace_s_arrival_s"] - metas[b]["trace_p_arrival_s"]
+            # evaluate.py passes the length of the context in seconds and the sampling rate,
+            # so that the shift uses exactly the numbers that defined the query's context
+            ratio, fs = metas[b]["_ctx_secs"] / ps_q, metas[b]["_fs"]
+            acc = np.zeros((n, C, K))
+            for j in best_i[b]:
+                sign = -1.0 if j < 0 else 1.0
+                idx = -j - 1 if j < 0 else j
+                shift = int(round(ratio * (self.lib_ps[idx] - ps_q) * fs))   # samples
+                shifts.append(shift)
+                # the neighbour as one continuous stream of samples per component: [C, T_lib*K]
+                stream = np.asarray(self.tokens[idx]).transpose(1, 0, 2).reshape(C, -1)
+                start = t0 * K + shift                         # where the copy begins in the neighbour
+                lo, hi = max(start, 0), min(start + n * K, stream.shape[1])
+                piece = np.zeros((C, n * K))                   # samples outside the stored window stay 0
+                if hi > lo:
+                    piece[:, lo - start:hi - start] = stream[:, lo:hi]
+                acc += sign * piece.reshape(C, n, K).transpose(1, 0, 2)      # back to tokens [n, C, K]
+            preds.append(torch.from_numpy(acc / self.k).float())
+        fs = metas[0]["_fs"]
+        print(f"time shift applied to the neighbour: median |shift| "
+              f"{np.median(np.abs(shifts)) / fs:.1f} s, 90th percentile {np.percentile(np.abs(shifts), 90) / fs:.1f} s")
+        return preds
 
 
 # ======================================================================================
@@ -379,9 +475,12 @@ def build(name: str, args) -> Forecaster:
         return KNN(args.library, k=args.knn_k, flip=not args.knn_no_flip, device=args.device)
     if name == "knn_params":
         return KNNParams(args.library, k=args.knn_k, flip=not args.knn_no_flip, device=args.device)
+    if name == "knn_params_aligned":
+        return KNNParamsAligned(args.library, k=args.knn_k, flip=not args.knn_no_flip, device=args.device)
     if name == "seismogpt":
         return SeismoGPT(args.checkpoint, args.device)
     raise ValueError(f"unknown model {name}")
 
 
-MODELS = ["zero", "persistence", "ar_burg", "linear", "gru", "knn", "knn_params", "seismogpt"]
+MODELS = ["zero", "persistence", "ar_burg", "linear", "gru", "knn", "knn_params", "knn_params_aligned",
+          "seismogpt"]
