@@ -38,6 +38,7 @@ from baselines.forecasters import MODELS, Forecaster, build                     
 from data.data_handling import SeismicWaveformDataset                             # noqa: E402
 from efficient_rollout import (METRICS_CSV_COLUMNS, _ItemSubset,                 # noqa: E402
                                evaluate_prediction_horizon)
+from utils import DEFAULT_BAND_HZ                                                 # noqa: E402
 
 
 def parse_args():
@@ -79,7 +80,7 @@ def main():
     loader = DataLoader(_ItemSubset(ds, items), batch_size=1, shuffle=False,
                         num_workers=a.num_workers,
                         multiprocessing_context="fork" if a.num_workers > 0 else None)
-    rows, contexts, ns, truths, metas = [], [], [], [], []
+    rows, contexts, ns, truths, metas, bands = [], [], [], [], [], []
     for idx, x in tqdm(loader, total=n, desc="load", unit="item"):
         item, x = int(idx[0]), x[0]                                  # x [T, C, K]
         ps = meta.iloc[item].get("trace_s_arrival_s", np.nan) - meta.iloc[item].get("trace_p_arrival_s", np.nan)
@@ -97,6 +98,9 @@ def main():
         # this context: its length in seconds and the sampling rate
         m["_ctx_secs"], m["_fs"] = float(ctx_secs), float(fs)
         metas.append(m)
+        # the pass band of this trace, for the spectral error (default if not in the metadata)
+        lo, hi = m.get("band_min_Hz", np.nan), m.get("band_max_Hz", np.nan)
+        bands.append((float(lo), float(hi)) if np.isfinite(lo) and np.isfinite(hi) else DEFAULT_BAND_HZ)
 
     # ---- forecast ---------------------------------------------------------------------
     model = build(a.model, a)
@@ -111,12 +115,12 @@ def main():
 
     # ---- metrics: same function and columns as efficient_rollout.py -------------------
     out = []
-    for item, y, p in tqdm(zip(rows, truths, preds), total=n, desc="metrics"):
+    for item, y, p, band in tqdm(zip(rows, truths, preds, bands), total=n, desc="metrics"):
         C = y.shape[1]
         y_true = y.permute(0, 2, 1).reshape(-1, C).float().numpy()   # [n*K, C], time order
         y_pred = p.permute(0, 2, 1).reshape(-1, C).float().numpy()
         out.append({"item": item, **evaluate_prediction_horizon(y_true, y_pred, fs=fs,
-                                                                skip_psd=a.skip_psd)})
+                                                                skip_psd=a.skip_psd, band=band)})
 
     Path(a.csv).parent.mkdir(parents=True, exist_ok=True)
     with open(a.csv, "w", newline="") as f:
@@ -124,12 +128,21 @@ def main():
         w.writeheader()
         w.writerows(out)
     info = {"model": a.model, "seconds_per_item": secs / n, "items": n,
-            "args": {k: v for k, v in vars(a).items()}}
+            "args": {k: v for k, v in vars(a).items()},
+            "psd_err": "rms of log10(Pt/Pp) over the pass band, Welch with 64-sample pieces (50 % overlap), "
+                       "floor 1e-4 x peak of Pt, in decades; global = mean over Z, N, E "
+                       "(quality_assurance/utils.compute_psd_band_error)",
+            "pass_band_hz": sorted({tuple(b) for b in bands})}
     if getattr(model, "last_mismatch", None) is not None:            # knn_params: how close the neighbours were
         info["knn_mismatch"] = model.last_mismatch
     if getattr(model, "last_neighbours", None) is not None:          # knn: which training window
         info["knn_neighbours"] = {int(i): model.last_neighbours[b].tolist() for b, i in enumerate(rows)}
     Path(a.csv + ".json").write_text(json.dumps(info, indent=1))
+    if not a.skip_psd and all(np.isnan(r["psd_err_global"]) for r in out):
+        # compute_psd_band_error returns nan when no frequency step of its spectrum (fs/64)
+        # falls inside the pass band: a band narrower than the spectrum's resolution
+        print(f"WARNING: psd_err is empty for every item: no frequency step of {fs / 64:.3f} Hz lies "
+              f"inside the pass band {sorted({tuple(b) for b in bands})} Hz of these data")
     ncc = np.array([r["ncc_global"] for r in out])
     print(f"NCC median {np.median(ncc):.3f}, mean {ncc.mean():.3f}, NCC < 0.5: {np.mean(ncc < 0.5):.1%}"
           f"  |  {secs / n * 1e3:.1f} ms per item  |  wrote {a.csv}")

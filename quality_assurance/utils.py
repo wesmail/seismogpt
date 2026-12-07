@@ -41,6 +41,50 @@ def compute_psd_metrics(
     psd_rel = np.mean(np.abs(Pt - Pp) / (Pt + eps)).item()
     return {"psd_logl2": psd_logl2, "psd_rel": psd_rel}
 
+# The pass band of the SobolSamplingV2 data (columns band_min_Hz and band_max_Hz of the
+# metadata). Used when the caller does not pass the band of its own data.
+DEFAULT_BAND_HZ = (0.02, 0.47619)
+
+
+def compute_psd_band_error(y_true, y_pred, fs, band=DEFAULT_BAND_HZ, rel_floor=1e-4, nperseg=64):
+    """
+    Spectral error of a forecast, in decades: the root-mean-square difference of the
+    log10 power spectra (Welch) of truth and forecast, over the frequencies INSIDE the
+    pass band of the data only.
+
+    Why not psd_logl2 (compute_psd_metrics): that metric averages over all frequencies up
+    to the Nyquist frequency. Above the upper corner of the band-pass filter the true
+    waveform has almost no power, a forecast's tiny broadband error does, and on a log
+    scale that difference is many decades. Half of the frequency axis lies there, so the
+    old metric measured the empty frequencies rather than the agreement of the spectra
+    (Reviewer 1, L419). Here:
+      - only frequencies in [band[0], band[1]] are compared;
+      - a floor of rel_floor x the peak of the true spectrum (1e-4 = 40 dB down) keeps
+        near-empty bins inside the band from dominating;
+      - the square root gives decades: 0.1 = spectra about 25 % apart on average,
+        0.3 = a factor 2, 1 = a factor 10;
+      - the spectra are averaged over pieces of nperseg samples, half overlapping
+        (64 samples = 34 s at 1.905 Hz). One piece covering the whole window, as in
+        compute_psd_metrics, gives so noisy an estimate that two waveforms with the same
+        spectrum differ by about 0.8 decades; with 34 s pieces by 0.2-0.3, while a clearly
+        wrong spectrum still gives about 1.5. Cost: periods of 33-50 s are not resolved
+        separately (frequency step fs/64 = 0.03 Hz).
+    Input: 1-D signals (one component). Returns a float, or nan if no bin is in the band.
+    """
+    y_true, y_pred = np.ravel(y_true), np.ravel(y_pred)
+    L = len(y_true)
+    nperseg = min(nperseg, L)
+    noverlap = nperseg // 2
+    f, Pt = welch(y_true, fs=fs, nperseg=nperseg, noverlap=noverlap, scaling="density")
+    _, Pp = welch(y_pred, fs=fs, nperseg=nperseg, noverlap=noverlap, scaling="density")
+    inb = (f >= band[0]) & (f <= band[1])
+    if not inb.any():
+        return float("nan")
+    floor = max(rel_floor * float(Pt[inb].max()), np.finfo(float).tiny)
+    d = np.log10((Pt[inb] + floor) / (Pp[inb] + floor))
+    return float(np.sqrt(np.mean(d ** 2)))
+
+
 def best_shift_by_xcorr(y_true, y_pred, fs, max_shift_s=10):
     """
     Find integer sample lag (pred shifted) that maximizes correlation.

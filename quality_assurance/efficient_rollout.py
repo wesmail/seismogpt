@@ -40,7 +40,7 @@ from tqdm import tqdm
 
 from data.data_handling import SeismicWaveformDataset
 from models.lightning_module import GPTLightning
-from utils import compute_robust_snr
+from utils import compute_robust_snr, compute_psd_band_error, DEFAULT_BAND_HZ
 from scipy.signal import welch
 
 # ---------------------------------------------------------------------------
@@ -86,7 +86,10 @@ def compute_psd_metrics(y_true, y_pred, fs=1.0, eps=1e-12):
     return {"psd_logl2": psd_logl2, "psd_rel": psd_rel}
 
 
-def evaluate_prediction_horizon(y_true_future, y_pred_future, fs=1.0, skip_psd=False):
+def evaluate_prediction_horizon(y_true_future, y_pred_future, fs=1.0, skip_psd=False,
+                                band=DEFAULT_BAND_HZ):
+    """Metrics of one forecast. y_*_future: [time, channels]. band: the pass band of the data
+    in Hz, for the spectral error psd_err (see utils.compute_psd_band_error)."""
     out = {}
     out["snr_db_global"] = compute_snr_db(y_true_future, y_pred_future)
     out["ncc_global"] = normalized_xcorr(y_true_future, y_pred_future)
@@ -117,10 +120,18 @@ def evaluate_prediction_horizon(y_true_future, y_pred_future, fs=1.0, skip_psd=F
                 y_true_future[:, ch: ch + 1], y_pred_future[:, ch: ch + 1], fs
             )
             out[f"robust_snr_db_{label}"] = rob_ch.get("snr_scaled_shifted_db", np.nan)
+            out[f"psd_err_{label}"] = compute_psd_band_error(
+                y_true_future[:, ch], y_pred_future[:, ch], fs, band=band)
         else:
             out[f"psd_logl2_{label}"] = np.nan
             out[f"psd_rel_{label}"] = np.nan
             out[f"robust_snr_db_{label}"] = np.nan
+            out[f"psd_err_{label}"] = np.nan
+    # the global spectral error is the average over the components. (psd_logl2_global above
+    # takes the spectrum of the flattened [time, channel] array, which interleaves Z, N, E,
+    # ... and so mixes the components; it is kept only for comparison with the paper.)
+    comp = [out[f"psd_err_{CHANNEL_LABELS[c]}"] for c in range(C)]
+    out["psd_err_global"] = float(np.mean(comp)) if np.all(np.isfinite(comp)) else np.nan
     return out
 
 
@@ -352,6 +363,8 @@ METRICS_CSV_COLUMNS = [
     "robust_snr_db_Z", "robust_snr_db_N", "robust_snr_db_E",
     "psd_logl2_Z", "psd_logl2_N", "psd_logl2_E",
     "psd_rel_Z", "psd_rel_N", "psd_rel_E",
+    # spectral error in the pass band, in decades (replaces psd_logl2; Reviewer 1, L419)
+    "psd_err_global", "psd_err_Z", "psd_err_N", "psd_err_E",
 ]
 
 
