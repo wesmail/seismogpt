@@ -208,12 +208,17 @@ class KNN(Forecaster):
     name = "knn"
 
     def __init__(self, library: str, k: int = 1, flip: bool = True,
-                 device: str = "cpu", chunk: int = 50_000):
+                 device: str = "cpu", chunk: int = 50_000, qbatch: int = 500):
         lib = Path(library)
         self.tokens = np.load(lib / "tokens.npy", mmap_mode="r")      # [N, T_lib, C, K]
         # cumulative energy per token: ||first t tokens||^2 = cum[:, t-1], for any t at once
         self.cum = np.load(lib / "cum_energy.npy", mmap_mode="r")     # [N, T_lib]
         self.k, self.flip, self.device, self.chunk = k, flip, device, chunk
+        # The search compares every query with every library window, so its tables have
+        # (queries x library windows) entries. With 10 000 test items at once that is tens
+        # of GB and the GPU runs out of memory (it did, on the cluster). The queries are
+        # therefore searched qbatch at a time. The result does not depend on qbatch.
+        self.qbatch = qbatch
         self.last_neighbours = None                                     # (index, sign) per item
 
     def forecast(self, ctx, n):
@@ -261,17 +266,22 @@ class KNN(Forecaster):
         for s in range(0, N, self.chunk):
             L = torch.from_numpy(np.ascontiguousarray(self.tokens[s:s + self.chunk, :T_max]))
             L = L.reshape(L.shape[0], -1).float().to(dev)                 # [n_c, T_max*D]
-            l2 = torch.from_numpy(np.ascontiguousarray(self.cum[s:s + self.chunk])).float().to(dev)
-            l2 = l2[:, t_idx].T                                           # [B, n_c]: energy of first T_q tokens
-            dot = Q @ L.T                                                 # [B, n_c]  (the only big operation)
-            cand_d, cand_i = [q2 + l2 - 2 * dot], [torch.arange(s, s + L.shape[0], device=dev).expand(B, -1)]
-            if self.flip:                                                 # ||q + l||^2: library with sign reversed
-                cand_d.append(q2 + l2 + 2 * dot)
-                cand_i.append(-(cand_i[0] + 1))
-            d = torch.cat([best_d] + cand_d, 1)
-            i = torch.cat([best_i] + cand_i, 1)
-            best_d, pos = d.topk(self.k, dim=1, largest=False)
-            best_i = i.gather(1, pos)
+            cum = torch.from_numpy(np.ascontiguousarray(self.cum[s:s + self.chunk])).float().to(dev)
+            ids = torch.arange(s, s + L.shape[0], device=dev)
+            # the library chunk is loaded once; the queries pass through it qbatch at a time
+            for b0 in range(0, B, self.qbatch):
+                sl = slice(b0, b0 + self.qbatch)
+                nb = q2[sl].shape[0]
+                l2 = cum[:, t_idx[sl]].T                                  # [nb, n_c]: energy of first T_q tokens
+                dot = Q[sl] @ L.T                                         # [nb, n_c]  (the only big operation)
+                cand_d, cand_i = [q2[sl] + l2 - 2 * dot], [ids.expand(nb, -1)]
+                if self.flip:                                             # ||q + l||^2: library with sign reversed
+                    cand_d.append(q2[sl] + l2 + 2 * dot)
+                    cand_i.append(-(cand_i[0] + 1))
+                d = torch.cat([best_d[sl]] + cand_d, 1)
+                i = torch.cat([best_i[sl]] + cand_i, 1)
+                best_d[sl], pos = d.topk(self.k, dim=1, largest=False)
+                best_i[sl] = i.gather(1, pos)
         return best_i.cpu().numpy()
 
 
@@ -329,17 +339,21 @@ class KNNParams(KNN):
             qf = q.copy()
             qf[:, 4:] *= -1.0
             queries.append((qf, -1))
-        best_d = best_i = None
-        for qq, sign in queries:
-            d = torch.cdist(torch.from_numpy(self._scale(qq)).float().to(self.device), self.lib_f)
-            i = torch.arange(d.shape[1], device=d.device).expand_as(d)
-            i = i if sign > 0 else -(i + 1)
-            if best_d is not None:
-                d, i = torch.cat([best_d, d], 1), torch.cat([best_i, i], 1)
-            best_d, pos = d.topk(self.k, dim=1, largest=False)
-            best_i = i.gather(1, pos)
-        best_i = best_i.cpu().numpy()
-        self._report_mismatch(q, best_i)
+        out = []
+        for b0 in range(0, len(q), self.qbatch):               # qbatch queries at a time (see KNN.__init__)
+            best_d = best_i = None
+            for qq, sign in queries:
+                d = torch.cdist(torch.from_numpy(self._scale(qq[b0:b0 + self.qbatch])).float().to(self.device),
+                                self.lib_f)
+                i = torch.arange(d.shape[1], device=d.device).expand_as(d)
+                i = i if sign > 0 else -(i + 1)
+                if best_d is not None:
+                    d, i = torch.cat([best_d, d], 1), torch.cat([best_i, i], 1)
+                best_d, pos = d.topk(self.k, dim=1, largest=False)
+                best_i = i.gather(1, pos)
+            out.append(best_i.cpu().numpy())
+        best_i = np.concatenate(out)
+        self._report_mismatch(q, best_i)                       # once, over all queries
         return best_i
 
     def _report_mismatch(self, q, best_i):
